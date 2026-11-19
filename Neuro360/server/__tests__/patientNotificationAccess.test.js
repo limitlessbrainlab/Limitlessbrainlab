@@ -31,8 +31,8 @@ test('report email signs only the authorized patient or legacy clinic document',
   }, async rpc(name) { return { data: name === 'resolve_document_owner' ? owner : clinicOwner }; },
   storage: { from() { return { async createSignedUrl(path, expiry) { signed++; assert.equal(path, 'patient/report.pdf'); assert.equal(expiry, 604800); return { data: { signedUrl: 'https://example.supabase.co/signed' } }; } }; } } };
   const handler = patientNotificationAccess('patientEmail', db);
-  async function request(url = 'https://example.supabase.co/storage/v1/object/public/neurosense-reports/patient/report.pdf') {
-    const req = { user: { role: 'super_admin' }, body: { patientEmail: 'p@example.test', reportUrl: url } };
+  async function request(url = 'https://example.supabase.co/storage/v1/object/public/neurosense-reports/patient/report.pdf', path) {
+    const req = { path, user: { role: 'super_admin' }, body: { patientEmail: 'p@example.test', reportUrl: url } };
     let status = 200, passed = false; const res = { status(s) { status = s; return res; }, json() {} };
     await handler(req, res, () => { passed = true; }); return { status, passed, req };
   }
@@ -40,4 +40,9 @@ test('report email signs only the authorized patient or legacy clinic document',
   owner = 'patient'; let result = await request(); assert.equal(result.passed, true); assert.match(result.req.body.reportUrl, /signed$/);
   assert.equal((await request('https://attacker.example/report.pdf')).status, 400);
   owner = null; clinicOwner = 'clinic'; assert.equal((await request()).passed, true);
+  assert.equal((await request(undefined, '/api/send-report-email')).status, 403);
+  owner = 'patient';
+  result = await request(undefined, '/api/send-report-email');
+  assert.deepEqual(result.req.reportAttachmentRef, { bucket: 'neurosense-reports', path: 'patient/report.pdf' });
+  assert.equal(signed, 2);
 });

@@ -18,7 +18,7 @@ const { createClinicSmtpRouter } = require('./routes/clinicSmtpRoutes');
 const { createPatientAuthRouter } = require('./routes/patientAuthRoutes');
 const { createClient } = require('@supabase/supabase-js');
 const bcrypt = require('bcryptjs');
-const { randomInt } = require('node:crypto');
+const { randomInt, randomUUID } = require('node:crypto');
 const { findAuthUserByEmail } = require('./utils/findAuthUserByEmail');
 const { getReportEmailHtml, getNeuroSenseReportEmailHtml } = require('../shared/reportEmailTemplate.cjs');
 
@@ -34,7 +34,8 @@ const { parseReportPage } = require('./services/adminReportPage');
 // Initialize Supabase client for server-side operations.
 // Routed per-request (prod vs staging by origin) via dbRouter; returns the plain
 // prod client when staging env vars are not configured (no behavior change).
-const { createRoutedClient } = require('./dbRouter');
+const { createRoutedClient, store: databaseRouteStore, stagingEnabled } = require('./dbRouter');
+const { recordStripeInvoice, isDecodeMyBrainInvoice } = require('./services/stripeInvoicePayment');
 const supabase = createRoutedClient();
 // Notification de-duplication. Claims a key the first time and returns true (send);
 // returns false if the key was already claimed (skip). Backed by the
@@ -199,8 +200,7 @@ function createBrevoTransporter(apiKey) {
   };
 }
 
-const activeTransporter = (() => {
-  if (productionMailRelayConfigured && process.env.MAIL_TRANSPORT === 'production') return createProductionMailRelayTransporter();
+const stagingEmailTransporter = (() => {
   if (brevoConfigured) return createBrevoTransporter(process.env.BREVO_API_KEY);
   if (brevoSmtpConfigured) {
     return nodemailer.createTransport({
@@ -234,7 +234,9 @@ const activeTransporter = (() => {
   return null;
 })();
 
-const emailTransporter = activeTransporter;
+const emailTransporter = productionMailRelayConfigured && process.env.MAIL_TRANSPORT === 'production'
+  ? createProductionMailRelayTransporter() : stagingEmailTransporter;
+const formatEmailFrom = (address, name = 'Limitless Brain Lab') => ({ name, address });
 const mailerConfigured = productionMailRelayConfigured || brevoConfigured || brevoSmtpConfigured || gmailFallbackConfigured;
 const ACTIVE_MAIL_PROVIDER = productionMailRelayConfigured && process.env.MAIL_TRANSPORT === 'production'
   ? 'production-relay'
@@ -350,11 +352,9 @@ function attachEmailFooter(html) {
 // attachment the footer references is present, and keep the existing plain-text + reply-to behaviour.
 function enhanceMailOptions(mailOptions) {
   const enhanced = { ...mailOptions };
-  // Every outbound message uses the verified production sender. Individual
-  // templates may provide a legacy `from` value, but it must never bypass the
-  // shared Brevo sender used by report and payment emails.
-  enhanced.from = EMAIL_FROM;
-  if (enhanced.html && !enhanced.html.includes('lbl-email-footer')) {
+  const isDecodeMyBrainReceipt = enhanced.from?.name === 'DecodeMyBrain' && enhanced.html?.includes('decodemybrain-email');
+  enhanced.from = isDecodeMyBrainReceipt ? formatEmailFrom(EMAIL_FROM_ADDRESS, 'DecodeMyBrain') : EMAIL_FROM;
+  if (enhanced.html && !isDecodeMyBrainReceipt && !enhanced.html.includes('lbl-email-footer')) {
     enhanced.html = attachEmailFooter(enhanced.html);
     if (fs.existsSync(SIGNATURE_PATH)) {
       const atts = Array.isArray(enhanced.attachments) ? [...enhanced.attachments] : [];
@@ -369,13 +369,6 @@ function enhanceMailOptions(mailOptions) {
   }
   if (!enhanced.replyTo && process.env.EMAIL_REPLY_TO) {
     enhanced.replyTo = process.env.EMAIL_REPLY_TO;
-  }
-  // Ensure a display name on the From header. A few flows set `from` to a bare address
-  // (invoice/renewal/payment-failed, or a clinic's own SMTP sender). A missing display name
-  // weakens the brand/trust signal that spam filters look at. Wrap bare addresses; leave
-  // already-named ("Name" <addr>) values untouched.
-  if (enhanced.from && typeof enhanced.from === 'string' && !enhanced.from.includes('<')) {
-    enhanced.from = `"Limitless Brain Lab" <${enhanced.from.trim()}>`;
   }
   // Add List-Unsubscribe to every message. Gmail/Outlook reward its presence with better
   // inbox placement. Idempotent: the report/OTP flows that already set it are left as-is.
@@ -396,9 +389,8 @@ function patchSendMail(t) {
   };
   return t;
 }
-if (emailTransporter) {
-  patchSendMail(emailTransporter);
-}
+if (emailTransporter) patchSendMail(emailTransporter);
+if (stagingEmailTransporter && stagingEmailTransporter !== emailTransporter) patchSendMail(stagingEmailTransporter);
 
 if (emailTransporter) {
   emailTransporter.verify((error, success) => {
@@ -407,7 +399,6 @@ if (emailTransporter) {
       console.error('Active provider:', ACTIVE_MAIL_PROVIDER);
       if (ACTIVE_MAIL_PROVIDER === 'gmail') console.error('Set BREVO_API_KEY or Brevo SMTP relay credentials on Render; Gmail SMTP ports are blocked there.');
       console.error('EMAIL_USER:', process.env.EMAIL_USER);
-      console.error('EMAIL_PASS length:', (process.env.EMAIL_PASS || '').length);
       console.error('EMAIL_PASS has spaces:', (process.env.EMAIL_PASS || '').includes(' '));
     } else {
       console.log(`Email transporter ready - connected via ${ACTIVE_MAIL_PROVIDER}`);
@@ -438,7 +429,8 @@ const DEPLOY_SIGNATURE = process.env.DEPLOY_SIGNATURE ||
 const SERVER_VERSION = DEPLOY_SIGNATURE;
 
 // Outbound email "From" address (all emails to users/patients/clinics)
-const EMAIL_FROM = `"Limitless Brain Lab" <${process.env.EMAIL_FROM || 'info@limitlessbrainlab.com'}>`;
+const EMAIL_FROM_ADDRESS = process.env.EMAIL_FROM || 'info@limitlessbrainlab.com';
+const EMAIL_FROM = `"Limitless Brain Lab" <${EMAIL_FROM_ADDRESS}>`;
 
 // Internal audit copy: specific credential + report emails are CC'd here (visible to
 // the recipient — deliberately CC, not BCC) so the business keeps a record of every
@@ -1218,6 +1210,11 @@ app.use((req, res, next) => {
   if (req.path.startsWith('/api/api/')) {
     req.url = req.url.replace('/api/api/', '/api/');
   }
+  next();
+});
+
+app.use(['/api/send-report-email', '/api/report-email-status'], (_req, _res, next) => {
+  if (stagingEnabled) return databaseRouteStore.run({ staging: true }, next);
   next();
 });
 
@@ -5205,65 +5202,85 @@ app.post('/api/stripe-webhook', express.raw({ type: 'application/json' }), async
       console.error('Database error:', dbError);
     }
 
-  // Handle subscription renewal success
+  // Record paid Stripe invoices and notify the customer and admin.
   } else if (event.type === 'invoice.payment_succeeded') {
     const invoice = event.data.object;
-    const customerEmail = invoice.customer_email;
-    const amountPaid = (invoice.amount_paid / 100).toFixed(2);
-    const currency = (invoice.currency || 'USD').toUpperCase();
+    if (event.livemode || invoice.status !== 'paid') return res.json({ received: true });
 
-    console.log(`✅ Subscription renewal successful for ${customerEmail} - ${currency} ${amountPaid}`);
+    const stagingContext = stagingEnabled ? { staging: true } : undefined;
+    let result;
+    try {
+      result = await databaseRouteStore.run(stagingContext, () => recordStripeInvoice(invoice, stripe, supabase));
+      if (result.payerUnresolved) throw new Error('Stripe invoice has no customer email');
+    } catch (error) {
+      console.error('Stripe invoice payment record failed:', invoice.id, error.message);
+      return res.status(500).json({ error: 'Failed to record Stripe invoice payment' });
+    }
 
-    if (mailerConfigured && customerEmail) {
-      const renewalMail = {
-        from: EMAIL_FROM,
+    const { customerEmail, isRenewal, payment } = result;
+    const { currency } = payment;
+    const amountPaid = payment.amount.toFixed(2);
+    const receiptTitle = isRenewal ? 'Subscription Renewed' : 'Payment Receipt';
+    const adminTitle = isRenewal ? 'Subscription Renewal Received' : 'Invoice Payment Received';
+    console.log(`✅ ${adminTitle}: ${invoice.id} - ${currency} ${amountPaid}`);
+
+    if (!stagingEmailTransporter) return res.json({ received: true });
+
+    let isDecodeMyBrain;
+    try {
+      isDecodeMyBrain = await isDecodeMyBrainInvoice(invoice, stripe);
+    } catch (error) {
+      console.error('Could not determine Stripe invoice receipt branding:', invoice.id, error.message);
+      return res.status(500).json({ error: 'Could not determine Stripe invoice receipt branding' });
+    }
+    if (await databaseRouteStore.run(stagingContext, () => claimNotificationOnce(`subscription:${invoice.id}:renewal-emails`))) {
+      const brandName = isDecodeMyBrain ? 'DecodeMyBrain' : 'Limitless Brain Lab';
+      const receiptMail = {
+        from: formatEmailFrom(EMAIL_FROM_ADDRESS, brandName),
         to: customerEmail,
-        subject: `Subscription Renewed Successfully - Limitless Brain Lab`,
-        attachments: [{ filename: 'logo.png', path: LOGO_PATH, cid: LOGO_CID }],
+        subject: `${receiptTitle} - ${brandName}`,
+        attachments: isDecodeMyBrain ? [] : [{ filename: 'logo.png', path: LOGO_PATH, cid: LOGO_CID }],
         html: `
           <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 24px rgba(0,0,0,0.08);">
             <div style="background: linear-gradient(135deg, #323956 0%, #1a1f36 100%); padding: 24px 32px; text-align: center;">
-              <img src="cid:company-logo" alt="Limitless Brain Lab" style="width: 70px; height: 70px; border-radius: 50%; object-fit: cover;" />
-              <h1 style="color: #ffffff; margin: 12px 0 0; font-size: 20px;">Subscription Renewed</h1>
+              ${isDecodeMyBrain ? '<!-- decodemybrain-email --><div style="color:#fff;font-size:22px;font-weight:700;">DecodeMyBrain</div>' : '<img src="cid:company-logo" alt="Limitless Brain Lab" style="width: 70px; height: 70px; border-radius: 50%; object-fit: cover;" />'}
+              <h1 style="color: #ffffff; margin: 12px 0 0; font-size: 20px;">${receiptTitle}</h1>
             </div>
             <div style="padding: 28px 32px;">
-              <p style="color: #333; font-size: 15px; line-height: 1.6;">Your Limitless Brain Lab subscription has been renewed successfully.</p>
+              <p style="color: #333; font-size: 15px; line-height: 1.6;">${isDecodeMyBrain ? (isRenewal ? 'Your DecodeMyBrain subscription has been renewed successfully.' : 'We received your payment to DecodeMyBrain.') : (isRenewal ? 'Your Limitless Brain Lab subscription has been renewed successfully.' : 'We received your payment to Limitless Brain Lab.')}</p>
               <div style="background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 12px; padding: 16px 20px; margin: 16px 0;">
                 <p style="margin: 0; color: #166534; font-weight: 600;">Amount Charged: ${currency} ${amountPaid}</p>
               </div>
-              <p style="color: #555; font-size: 14px;">Your access to all features continues uninterrupted. Thank you for being part of the Limitless Brain Lab community.</p>
-              <div style="text-align: center; margin-top: 24px;">
+              <p style="color: #555; font-size: 14px;">Invoice ID: ${invoice.id}</p>
+              ${isDecodeMyBrain ? '' : `<div style="text-align: center; margin-top: 24px;">
                 <a href="${APP_URL}/dashboard" style="display: inline-block; background: #323956; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 8px; font-weight: 600; font-size: 14px;">Go to Dashboard</a>
-              </div>
+              </div>`}
             </div>
-            <div style="background: #f8fafc; padding: 16px 32px; text-align: center; border-top: 1px solid #e2e8f0;">
-              <p style="margin: 0; color: #94a3b8; font-size: 11px;">Limitless Brain Lab &bull; Health, Wealth & Happiness for All</p>
-            </div>
+            ${isDecodeMyBrain ? '' : '<div style="background: #f8fafc; padding: 16px 32px; text-align: center; border-top: 1px solid #e2e8f0;"><p style="margin: 0; color: #94a3b8; font-size: 11px;">Limitless Brain Lab &bull; Health, Wealth & Happiness for All</p></div>'}
           </div>
         `
       };
-      emailTransporter.sendMail(renewalMail)
-        .then(() => console.log('✉️ Renewal confirmation email sent'))
-        .catch(err => console.error('❌ Renewal email failed:', err.message));
+      stagingEmailTransporter.sendMail(receiptMail)
+        .then(() => console.log('✉️ Stripe invoice receipt sent'))
+        .catch(err => console.error('❌ Stripe invoice receipt failed:', err.message));
 
-      // Internal copy — renewals previously notified no one internally
-      emailTransporter.sendMail({
+      stagingEmailTransporter.sendMail({
         from: EMAIL_FROM,
         to: process.env.EMAIL_TO || process.env.EMAIL_USER,
-        subject: `Subscription Renewal Received - ${customerEmail}`,
+        subject: `${adminTitle} - ${brandName} - ${customerEmail}`,
         html: `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e5e7eb; border-radius: 12px; overflow: hidden;">
             <div style="padding: 24px 28px;">
-              <h2 style="color: #323956; margin-top: 0;">Subscription Renewal</h2>
+              <h2 style="color: #323956; margin-top: 0;">${adminTitle}</h2>
               <p><strong>Customer:</strong> ${customerEmail}</p>
               <p><strong>Amount:</strong> ${currency} ${amountPaid}</p>
               <p><strong>Invoice ID:</strong> ${invoice.id}</p>
-              <p><strong>Date:</strong> ${new Date().toISOString()}</p>
+              <p><strong>Date:</strong> ${payment.created_at}</p>
             </div>
             ${CONTACT_STRIP_HTML}
           </div>
         `
-      }).catch(err => console.error('Admin renewal email failed:', err.message));
+      }).catch(err => console.error('Admin Stripe invoice email failed:', err.message));
     }
 
   // Handle failed payment
@@ -7525,24 +7542,13 @@ app.post('/api/send-email-update-notification', authMiddleware, patientNotificat
 // Send QEEG Report Email to Clinic and Patient
 app.post('/api/send-report-email', authMiddleware, patientNotificationAccess('patientEmail'), async (req, res) => {
   try {
-    const {
-      patientName,
-      patientEmail,
-      clinicName,
-      clinicEmail,
-      reportUrl,
-      generatedAt,
-      reportType
-    } = req.body;
-
-    console.log('📧 send-report-email called:', {
-      patientName,
-      patientEmail,
-      clinicName,
-      clinicEmail,
-      reportUrl: reportUrl ? reportUrl.slice(0, 100) : undefined,
-      generatedAt
-    });
+    const { patientId, reportUrl, generatedAt, reportType } = req.body || {};
+    const reportRef = req.reportAttachmentRef;
+    const patient = req.authorizedPatient;
+    if (!patientId || !reportUrl || !reportRef || patient?.id !== patientId) return res.status(403).json({ success: false, message: 'Report access denied' });
+    const patientName = patient.full_name || 'Patient';
+    const patientEmail = patient.email;
+    const { clinicName, clinicEmail } = req.body;
 
     // clinicEmail is OPTIONAL — the patient must always get the report; the clinic
     // copy is only sent when a real clinic email is supplied (never a fake fallback).
@@ -7553,7 +7559,7 @@ app.post('/api/send-report-email', authMiddleware, patientNotificationAccess('pa
       });
     }
 
-    if (!emailTransporter) {
+    if (!stagingEmailTransporter) {
       console.error('❌ send-report-email failed: no email transporter configured');
       return res.status(500).json({
         success: false,
@@ -7561,76 +7567,70 @@ app.post('/api/send-report-email', authMiddleware, patientNotificationAccess('pa
       });
     }
 
-    const transporter = emailTransporter;
-    const fromEmail = EMAIL_FROM;
-
-    const FRONTEND_URL = APP_URL;
-    const patientLoginUrl = `${FRONTEND_URL}/patient/login`;
-    const clinicLoginUrl = `${FRONTEND_URL}/clinic/login`;
-
-    // NeuroSense Report (QEEG) uses its own template/subject; everything else keeps the
-    // existing Neuro Performance Report template unchanged.
-    const isNeuroSense = reportType === 'neurosense';
-    const reportLabel = isNeuroSense ? 'NeuroSense Report' : 'Neuro Performance Report';
-    const buildReportHtml = isNeuroSense ? getNeuroSenseReportEmailHtml : getReportEmailHtml;
-
-    const reportHtmlPatient = buildReportHtml({ isClinic: false, patientName, clinicName, reportUrl, loginUrl: patientLoginUrl, generatedAt });
-    const reportHtmlClinic = buildReportHtml({ isClinic: true, patientName, clinicName, reportUrl, loginUrl: clinicLoginUrl, generatedAt });
-
-    const patientMailOptions = {
-      from: fromEmail,
-      to: patientEmail,
-      cc: INTERNAL_COPY_EMAIL,
-      replyTo: process.env.EMAIL_REPLY_TO || process.env.EMAIL_USER || EMAIL_FROM,
-      headers: {
-        'List-Unsubscribe': `<mailto:${process.env.EMAIL_REPLY_TO || process.env.EMAIL_USER || 'noreply@limitlessbrainlab.com'}?subject=unsubscribe>`,
-        'X-Mailer': 'Limitless Brain Lab Mailer'
-      },
-      subject: `Your ${reportLabel} is Ready`,
-      text: `Hi ${patientName || 'there'},\n\nYour ${reportLabel} is ready.\n\nDownload your report (PDF): ${reportUrl}\nLog in to your portal: ${patientLoginUrl}\n\nThe Limitless Brain Lab Team`,
-      attachments: getLogoAttachment(),
-      html: reportHtmlPatient
-    };
-
-    let clinicEmailSent = false;
-
-    // Always send to the patient first. The clinic copy is non-fatal.
-    await transporter.sendMail(patientMailOptions);
-    console.log('✉️ Patient report email sent:', patientEmail);
-
-    if (clinicEmail) {
-      const clinicMailOptions = {
-        from: fromEmail,
-        to: clinicEmail,
-        cc: INTERNAL_COPY_EMAIL,
-        subject: `${reportLabel} — ${patientName || 'Patient'}`,
-        text: `Hello ${clinicName || 'Clinic'},\n\nThe ${reportLabel} for ${patientName || 'your patient'} is ready for clinical review.\n\nDownload the report (PDF): ${reportUrl}\nLog in to your portal: ${clinicLoginUrl}\n\nThe Limitless Brain Lab Team`,
-        attachments: getLogoAttachment(),
-        html: reportHtmlClinic
-      };
-      try {
-        await transporter.sendMail(clinicMailOptions);
-        clinicEmailSent = true;
-        console.log('✉️ Clinic report email sent:', clinicEmail);
-      } catch (clinicError) {
-        console.error('⚠️ Clinic report email failed:', clinicError);
-      }
+    const reportTypeKey = reportType === 'neurosense' ? 'neurosense' : 'performance';
+    const jobId = randomUUID();
+    let attachmentBucket = reportRef.bucket;
+    let attachmentPath = reportRef.path;
+    if (reportRef.local) {
+      const bytes = await fs.promises.readFile(path.join(__dirname, 'uploads', reportRef.filename));
+      if (bytes.length > 15 * 1024 * 1024) return res.status(413).json({ success: false, message: 'Report PDF exceeds the 15 MB email attachment limit' });
+      attachmentBucket = 'report-email-attachments';
+      attachmentPath = `${jobId}/${reportRef.filename}`;
+      const { error } = await supabase.storage.from(attachmentBucket).upload(attachmentPath, bytes, { contentType: 'application/pdf', upsert: false });
+      if (error) throw error;
     }
-
-    const message = clinicEmail
-      ? clinicEmailSent
-        ? 'Report emails sent to clinic and patient successfully'
-        : 'Patient email sent; clinic email failed'
-      : 'Report email sent to patient successfully';
-
-    return res.json({ success: true, message });
+    const { error: queueError } = await supabase.from('report_email_jobs').insert({
+      id: jobId,
+      requested_by: req.user.id,
+      patient_id: patient.id,
+      clinic_id: patient.clinic_id || patient.org_id || null,
+      patient_email: patientEmail,
+      clinic_email: clinicEmail || null,
+      patient_name: patientName,
+      clinic_name: clinicName,
+      report_type: reportTypeKey,
+      generated_at: generatedAt || null,
+      report_bucket: attachmentBucket,
+      report_path: attachmentPath
+    });
+    if (queueError) {
+      if (reportRef.local) await supabase.storage.from(attachmentBucket).remove([attachmentPath]).catch(() => {});
+      throw queueError;
+    }
+    return res.status(202).json({ success: true, status: 'queued', jobId, message: 'Report email queued and will be delivered in the background' });
 
   } catch (error) {
-    console.error('❌ Error sending report emails:', error);
-    return res.status(500).json({
-      success: false,
-      message: `Email send failed: ${error.message || 'Unknown error'}`
+    console.error('❌ Report email failed:', {
+      message: error.message,
+      code: error.code,
+      command: error.command,
+      responseCode: error.responseCode
     });
+    return res.status(502).json({
+      success: false,
+      message: 'Could not queue report email; no email was sent'
+    });
+  }
+});
+
+app.get('/api/report-email-status', authMiddleware, async (req, res) => {
+  if (!['super_admin', 'clinic_admin'].includes(req.user?.role)) return res.status(403).json({ success: false, message: 'Clinic access required' });
+  const jobId = String(req.query?.jobId || '');
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(jobId)) {
+    return res.status(400).json({ success: false, message: 'Invalid email job ID' });
+  }
+  try {
+    const { data: job, error } = await supabase.from('report_email_jobs')
+      .select('id,status,patient_id,completed_at,error_message').eq('id', jobId).maybeSingle();
+    if (error) throw error;
+    if (!job) return res.status(404).json({ success: false, message: 'Email job not found' });
+    const { requirePatientAccess: requireOwnedPatient } = require('./utils/patientAccess');
+    await requireOwnedPatient(req.user, job.patient_id, null, supabase);
+    return res.json({ success: true, status: job.status, clinicCopyFailed: job.status === 'sent' && Boolean(job.error_message), completedAt: job.completed_at });
+  } catch (error) {
+    if (error.status === 403) return res.status(403).json({ success: false, message: 'Email job access denied' });
+    console.error('Report email status lookup failed:', error.message);
+    return res.status(503).json({ success: false, message: 'Unable to check email status' });
   }
 });
 
@@ -9065,9 +9065,105 @@ app.post('/api/notifications/send', async (req, res) => {
 setupErrorHandling(app);
 
 // ===== START SERVER =====
+const reportEmailQueueBusy = { production: false, staging: false };
+
+async function deliverReportEmailJob(job, db) {
+  const downloadStartedAt = Date.now();
+  const { data, error } = await db.storage.from(job.report_bucket).download(job.report_path);
+  if (error) throw error;
+  const pdfBytes = Buffer.from(await data.arrayBuffer());
+  console.info(`Report email job ${job.id} PDF download completed`, { durationMs: Date.now() - downloadStartedAt, sizeBytes: pdfBytes.length });
+  if (pdfBytes.length > 15 * 1024 * 1024) {
+    const tooLarge = new Error('Report PDF exceeds the 15 MB email attachment limit');
+    tooLarge.permanent = true;
+    throw tooLarge;
+  }
+
+  const isNeuroSense = job.report_type === 'neurosense';
+  const reportLabel = isNeuroSense ? 'NeuroSense Report' : 'Neuro Performance Report';
+  const patientLoginUrl = `${APP_URL}/patient/login`;
+  const clinicLoginUrl = `${APP_URL}/clinic/login`;
+  const safePatientName = String(job.patient_name || 'Patient').replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'Patient';
+  const filename = `${isNeuroSense ? 'NeuroSense' : 'Neuro-Performance'}-Report-${safePatientName}.pdf`;
+  const pdfAttachment = { filename, content: pdfBytes, contentType: 'application/pdf' };
+  const buildHtml = isNeuroSense ? getNeuroSenseReportEmailHtml : getReportEmailHtml;
+  const replyTo = process.env.EMAIL_REPLY_TO || process.env.EMAIL_USER || EMAIL_FROM_ADDRESS;
+  const base = {
+    from: EMAIL_FROM,
+    replyTo,
+    headers: { 'List-Unsubscribe': `<mailto:${replyTo}?subject=unsubscribe>`, 'X-Mailer': 'Limitless Brain Lab Mailer' },
+    attachments: [...getLogoAttachment(), pdfAttachment]
+  };
+  const sendStartedAt = Date.now();
+  const deliveries = await Promise.allSettled([
+    stagingEmailTransporter.sendMail({ ...base, to: job.patient_email, subject: `Your ${reportLabel} is Ready`,
+      text: `Hi ${job.patient_name || 'there'},\n\nYour ${reportLabel} is ready and attached to this email as a PDF.\nLog in to your portal: ${patientLoginUrl}\n\nThe Limitless Brain Lab Team`,
+      html: buildHtml({ isClinic: false, patientName: job.patient_name, clinicName: job.clinic_name, loginUrl: patientLoginUrl, generatedAt: job.generated_at, attached: true }) }),
+    ...(job.clinic_email ? [stagingEmailTransporter.sendMail({ ...base, to: job.clinic_email, subject: `${reportLabel} — ${job.patient_name || 'Patient'}`,
+      text: `Hello ${job.clinic_name || 'Clinic'},\n\nThe ${reportLabel} for ${job.patient_name || 'your patient'} is ready for clinical review and attached to this email as a PDF.\nLog in to your portal: ${clinicLoginUrl}\n\nThe Limitless Brain Lab Team`,
+      html: buildHtml({ isClinic: true, patientName: job.patient_name, clinicName: job.clinic_name, loginUrl: clinicLoginUrl, generatedAt: job.generated_at, attached: true }) })] : [])
+  ]);
+  console.info(`Report email job ${job.id} transport completed`, { durationMs: Date.now() - sendStartedAt });
+  if (deliveries[0].status === 'rejected') throw deliveries[0].reason;
+  return deliveries[1]?.status === 'rejected' ? deliveries[1].reason.message : null;
+}
+
+async function pollReportEmailQueue(staging = false) {
+  const slot = staging ? 'staging' : 'production';
+  if (reportEmailQueueBusy[slot] || !supabase) return;
+  reportEmailQueueBusy[slot] = true;
+  const context = staging ? { staging: true } : undefined;
+  try {
+    await databaseRouteStore.run(context, async () => {
+      try {
+        const { data: attachments, error: claimError } = await supabase.rpc('claim_report_email_attachment_cleanup');
+        if (claimError) throw claimError;
+        const attachment = attachments?.[0];
+        if (attachment) {
+          const { error: removeError } = await supabase.storage.from('report-email-attachments').remove([attachment.attachment_path]);
+          if (removeError) throw removeError;
+        }
+      } catch (error) {
+        console.error(`Report email attachment cleanup failed (${slot}):`, error.message);
+      }
+      if (!stagingEmailTransporter) return;
+      const { data: jobs, error } = await supabase.rpc('claim_report_email_jobs');
+      if (error) throw error;
+      const job = jobs?.[0];
+      if (!job) return;
+      let status = 'sent';
+      let errorMessage = null;
+      try {
+        errorMessage = await deliverReportEmailJob(job, supabase);
+        console.info(`Report email job ${job.id} sent`, errorMessage ? { clinicDeliveryError: errorMessage } : {});
+      } catch (error) {
+        errorMessage = String(error.message || 'Email delivery failed').slice(0, 1000);
+        status = error.permanent || job.attempts >= 4 ? 'failed' : 'pending';
+        console.error(`Report email job ${job.id} failed on attempt ${job.attempts}:`, { message: errorMessage, code: error.code, command: error.command });
+      }
+      const retryAt = status === 'pending' ? new Date(Date.now() + Math.min(60 * 60 * 1000, 30000 * (2 ** (job.attempts - 1)))).toISOString() : null;
+      const { error: updateError } = await supabase.from('report_email_jobs').update({
+        status,
+        error_message: errorMessage,
+        ...(retryAt ? { available_at: retryAt } : {}),
+        claimed_at: null,
+        completed_at: status === 'sent' ? new Date().toISOString() : null
+      }).eq('id', job.id);
+      if (updateError) throw updateError;
+    });
+  } catch (error) {
+    console.error(`Report email queue poll failed (${slot}):`, error.message);
+  } finally {
+    reportEmailQueueBusy[slot] = false;
+  }
+}
+
 app.listen(PORT, () => {
   logger.info(`Server running on port ${PORT}`, { environment: process.env.NODE_ENV });
   logger.info(`CORS enabled for: ${allowedOrigins.join(', ')}`);
+
+  setInterval(() => { void pollReportEmailQueue(stagingEnabled); }, 5000).unref();
+  logger.info('Staging report email queue worker enabled');
 
   // Keep-alive self-ping: Render's free tier spins the instance down after ~15 min of
   // no inbound requests (cold start of 50s+). Pinging our own PUBLIC url on a timer

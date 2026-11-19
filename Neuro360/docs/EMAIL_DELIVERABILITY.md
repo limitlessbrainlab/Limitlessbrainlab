@@ -1,22 +1,45 @@
-# Email Deliverability Setup — Keeping Mail Out of Spam
+# Staging report email delivery
 
-> **History:** An earlier version of this doc described a **Brevo** setup with a
-> `@gmail.com` From address. That is obsolete. Brevo has been removed from the
-> code; all mail now sends via **Gmail / Google Workspace SMTP** from a domain
-> address. Do **not** re-add the Brevo SPF record (`include:spf.brevo.com`) — it
-> does not authorize Google's servers and would break authentication.
+The staging Vercel functions handle `POST /api/send-report-email` and
+`GET /api/report-email-status` on the same origin. The enqueue endpoint
+authorizes access to the patient and report before creating a job in the
+staging Supabase database. It returns `202 Accepted` and a job ID. The frontend
+shows **Queued** while polling every five seconds for up to ten minutes.
 
-## How mail is sent today
+The staging Render worker claims queued jobs, downloads the PDF and attaches
+it directly to the email. Local PDFs are first copied into the private
+`report-email-attachments` bucket. The worker removes those copies after a
+job reaches a terminal state, including recovery after a worker stops on its
+last attempt. Failed removals are retried.
 
-- **Transport:** `smtp.gmail.com:465` (`secure: true`), authenticated as
-  `EMAIL_USER = info@limitlessbrainlab.com` — a real Google Workspace mailbox.
-  See `server/index.js` (`createTransport`) and `api/send-report-email.js`.
-- **From:** `"Limitless Brain Lab" <info@limitlessbrainlab.com>`
-  (constant `EMAIL_FROM`, `server/index.js`). Because the From domain and the
-  authenticated account share the domain, **SPF, DKIM, and DMARC all align.**
-- **Render must be on a paid plan** — the free tier blocks SMTP ports 25/465/587,
-  so mail would not send at all. See the boot warning in `server/index.js` and
-  `render.yaml`.
+Configure a staging-only mail provider on Render. The worker and Stripe
+receipts can use the configured staging Brevo provider, or Gmail SMTP for
+local development. Free Render instances cannot use Gmail SMTP on port 465.
+The worker records patient delivery and any clinic-copy failure separately.
+**Sent** means the configured provider accepted the message.
+
+## Deployment prerequisites
+
+Confirm the staging Vercel project, staging Render service, and staging
+Supabase database before deploying. Both report-email functions and the
+worker must use the same staging database. Configure the staging URL and
+service-role key as `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` on a
+dedicated staging service, or use the corresponding `STAGING_SUPABASE_`
+variables on a service with both database configurations. Set `STAGING_REPORT_BACKEND_URL`
+to the confirmed staging Render origin for local PDFs. If that backend routes
+by frontend origin, set `STAGING_ORIGIN` to the confirmed staging Vercel origin.
+
+The staging database must have these migrations before deploying this code:
+
+- `supabase/migrations/20261119000000_add_payments_stripe_invoice_id.sql`
+- `supabase/migrations/20261119170000_report_email_queue.sql`
+- `supabase/migrations/20261119121649_report_email_attachment_cleanup.sql`
+
+The Stripe staging webhook must use Stripe test-mode credentials. A paid
+DecodeMyBrain invoice uses the DecodeMyBrain display name and receipt template
+when its descriptions, products, or exact brand metadata identify the brand.
+Other paid invoices use Limitless Brain Lab. If Stripe cannot resolve branding
+signals, the webhook leaves the receipt unclaimed for a retry.
 
 ## DNS (already live and correct — verify, don't change)
 
@@ -51,9 +74,7 @@ These are applied automatically to every send by `enhanceMailOptions()` /
 - **`List-Unsubscribe`** header on every message (report/OTP flows set their own).
 - **`Reply-To`** applied from `EMAIL_REPLY_TO` when set.
 - **No remote images:** the shared footer uses text links for social media (not
-  hotlinked icons); the logo and signature are embedded as `cid:` attachments.
-  The Vercel report sender (`api/send-report-email.js`) can't read `/public`, so
-  it loads the logo from the brand domain `https://limitlessbrainlab.com/…`.
+  hotlinked icons); the worker embeds the logo and signature as `cid:` attachments.
 - **No free-mail address in bodies:** contact copy uses `info@limitlessbrainlab.com`.
 
 ## Optional improvements

@@ -20,6 +20,45 @@ const getFreshToken = async () => {
   return null;
 };
 
+const watchReportEmailStatus = async (baseUrl, headers, jobId, toastId, sentMessage, onStatus) => {
+  if (!jobId) {
+    toast('Email request was accepted, but its final status cannot be checked.', { id: toastId, duration: 8000 });
+    return;
+  }
+  const stopAt = Date.now() + 10 * 60 * 1000;
+  toast.loading('Email queued. Waiting for delivery confirmation…', { id: toastId });
+  while (jobId && Date.now() < stopAt) {
+    try {
+      const response = await fetch(`${baseUrl}/api/report-email-status?jobId=${encodeURIComponent(jobId)}`, {
+        headers,
+        cache: 'no-store',
+        signal: AbortSignal.timeout(10000)
+      });
+      if (!response.ok) throw Object.assign(new Error('Status unavailable'), { status: response.status });
+      const { status, clinicCopyFailed } = await response.json();
+      if (status === 'sent') {
+        const finalStatus = clinicCopyFailed ? 'partial' : 'sent';
+        onStatus?.(finalStatus);
+        if (clinicCopyFailed) toast.error('Report was sent to the patient, but the clinic copy failed.', { id: toastId, duration: 8000 });
+        else toast.success(sentMessage, { id: toastId, duration: 6000 });
+        return;
+      }
+      if (status === 'failed') {
+        onStatus?.('failed');
+        toast.error('Email could not be sent after retries. Please try again.', { id: toastId, duration: 8000 });
+        return;
+      }
+    } catch (error) {
+      if ([400, 401, 403, 404].includes(error.status)) {
+        toast.error('Email is queued, but its delivery status could not be checked.', { id: toastId, duration: 8000 });
+        return;
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 5000));
+  }
+  toast('Email is still processing. Its final status is not confirmed yet.', { id: toastId, duration: 8000 });
+};
+
 const parseResultsData = (data) => {
   if (Array.isArray(data)) return data;
   if (typeof data === 'string') { try { return JSON.parse(data); } catch { return []; } }
@@ -92,6 +131,11 @@ const AlgorithmDataProcessor = () => {
   const [dataType, setDataType] = useState(null); // 'raw' or 'zscore'
   const [parameterNotes, setParameterNotes] = useState(''); // Notes for parameter analysis
   const [isSendingReport, setIsSendingReport] = useState(false); // State for sending report to clinic/patient
+  const [sendingHistoryReportId, setSendingHistoryReportId] = useState(null);
+  const [reportEmailStatus, setReportEmailStatus] = useState('idle');
+  const [claudeEmailStatus, setClaudeEmailStatus] = useState('idle');
+  const reportEmailJobRef = useRef(null);
+  const claudeEmailJobRef = useRef(null);
   const [reportSent, setReportSent] = useState(false); // Locks send button after successful send (prevents duplicate emails)
   const [claudeReportSent, setClaudeReportSent] = useState(false); // Same for Claude report send button
   const [processingStartTime, setProcessingStartTime] = useState(null); // Track processing start time
@@ -445,7 +489,11 @@ const AlgorithmDataProcessor = () => {
     setPdfUrl(null);
     setIsSaving(false);
     setReportSent(false);
+    setReportEmailStatus('idle');
+    reportEmailJobRef.current = null;
     setClaudeReportSent(false);
+    setClaudeEmailStatus('idle');
+    claudeEmailJobRef.current = null;
     // Reset QEEG PDF URLs for fresh session
     setEyesOpenUrl(null);
     setEyesClosedUrl(null);
@@ -487,7 +535,11 @@ const AlgorithmDataProcessor = () => {
     setIsSaved(false);
     setIsSaving(false);
     setReportSent(false);
+    setReportEmailStatus('idle');
+    reportEmailJobRef.current = null;
     setClaudeReportSent(false);
+    setClaudeEmailStatus('idle');
+    claudeEmailJobRef.current = null;
     setParameterNotes(''); // Reset notes when going back
     // Reload patients to update status
     loadPatients();
@@ -520,8 +572,12 @@ const AlgorithmDataProcessor = () => {
     setPdfUrl(null);
     setSavedResultId(null);
     setReportSent(false);
+    setReportEmailStatus('idle');
+    reportEmailJobRef.current = null;
     // Reset NeuroSense Performance (Claude) report state
     setClaudeReportSent(false);
+    setClaudeEmailStatus('idle');
+    claudeEmailJobRef.current = null;
     setClaudeReportUrl(null);
     setClaudeReportId(null);
     setClaudeReportError(null);
@@ -603,7 +659,11 @@ const AlgorithmDataProcessor = () => {
       setIsSaving(false);
       setPdfUrl(null);
       setReportSent(false);
+      setReportEmailStatus('idle');
+      reportEmailJobRef.current = null;
       setClaudeReportSent(false);
+      setClaudeEmailStatus('idle');
+      claudeEmailJobRef.current = null;
     }
   };
 
@@ -1873,9 +1933,9 @@ const AlgorithmDataProcessor = () => {
       await saveSharedReport(reportData);
 
       // Send report emails to clinic and patient
+      const sendToastId = toast.loading('Queueing report email…');
       try {
-        const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
-        const baseUrl = apiUrl.replace(/\/api\/?$/, '');
+        const baseUrl = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/api\/?$/, '');
 
         const { clinicEmail, clinicName } = await resolveClinicForEmail({ patientId: selectedPatient?.id, clinicId: selectedPatient.clinicId || selectedPatient.clinic_id || selectedPatient.org_id });
 
@@ -1889,32 +1949,38 @@ const AlgorithmDataProcessor = () => {
           method: 'POST',
           headers: emailHeaders,
           body: JSON.stringify({
+            patientId: selectedPatient.id,
             patientName: patientName,
             patientEmail: selectedPatient.email,
             clinicName: clinicName,
             clinicEmail: clinicEmail,
-            reportUrl: fullUrl,
+            reportUrl: filePath.startsWith('/uploads/') ? filePath : fullUrl,
             reportFileName: fileName,
             reportType: 'neurosense',
             generatedAt: new Date().toISOString()
           })
         });
 
+        const emailResult = await emailResponse.json().catch(() => null);
         if (!emailResponse.ok) {
-          const emailErrorData = await emailResponse.json().catch(() => null);
+          const emailErrorData = emailResult;
           const emailErrorMessage = emailErrorData?.message || emailErrorData?.error || `Server error (${emailResponse.status})`;
           console.error('Failed to send report emails:', emailErrorMessage);
-          toast.error(`Report saved, but email delivery failed: ${emailErrorMessage}`);
+          toast.error(`Report saved, but email delivery failed: ${emailErrorMessage}`, { id: sendToastId });
         } else {
-          toast.success(
-            `Report sent successfully!\n\n✓ Emails sent to clinic and patient\n✓ Accessible in clinic Reports section`,
-            { duration: 5000 }
-          );
           setReportSent(true);
+          setReportEmailStatus('queued');
+          reportEmailJobRef.current = emailResult?.jobId || null;
+          void watchReportEmailStatus(baseUrl, emailHeaders, emailResult?.jobId, sendToastId,
+            'Report email sent.', status => {
+              if (reportEmailJobRef.current !== emailResult?.jobId) return;
+              setReportEmailStatus(status);
+              if (status === 'failed') setReportSent(false);
+            });
         }
       } catch (emailError) {
         console.error('Error preparing report emails:', emailError);
-        toast.error('Report saved, but email delivery failed. Please check the server logs.');
+        toast.error('Report saved, but email delivery could not be queued.', { id: sendToastId });
       }
 
     } catch (error) {
@@ -1948,6 +2014,7 @@ const AlgorithmDataProcessor = () => {
       if (pdfUrl && !reportSent) {
         await handleSendReport();
       }
+
 
       const patientName = getPatientName(selectedPatient);
       const clinicId = selectedPatient.clinicId || selectedPatient.clinic_id || selectedPatient.org_id;
@@ -2040,9 +2107,9 @@ const AlgorithmDataProcessor = () => {
       await saveSharedReport(reportData);
 
       // Send report emails to clinic and patient
+      const sendToastId = toast.loading('Queueing report email…');
       try {
-        const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
-        const baseUrl = apiUrl.replace(/\/api\/?$/, '');
+        const baseUrl = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/api\/?$/, '');
 
         const { clinicEmail, clinicName } = await resolveClinicForEmail({ patientId: selectedPatient?.id, clinicId: selectedPatient.clinicId || selectedPatient.clinic_id || selectedPatient.org_id });
 
@@ -2056,29 +2123,38 @@ const AlgorithmDataProcessor = () => {
           method: 'POST',
           headers: emailHeaders,
           body: JSON.stringify({
+            patientId: selectedPatient.id,
             patientName: patientName,
             patientEmail: selectedPatient.email,
             clinicName: clinicName,
             clinicEmail: clinicEmail,
-            reportUrl: fullUrl,
+            reportUrl: filePath.startsWith('/uploads/') ? filePath : fullUrl,
             reportFileName: fileName,
             reportType: 'claude',
             generatedAt: new Date().toISOString()
           })
         });
 
+        const emailResult = await emailResponse.json().catch(() => null);
         if (!emailResponse.ok) {
-          const emailErrorData = await emailResponse.json().catch(() => null);
+          const emailErrorData = emailResult;
           const emailErrorMessage = emailErrorData?.message || emailErrorData?.error || `Server error (${emailResponse.status})`;
           console.error('Failed to send Claude report emails:', emailErrorMessage);
-          toast.error(`Report saved, but email delivery failed: ${emailErrorMessage}`);
+          toast.error(`Report saved, but email delivery failed: ${emailErrorMessage}`, { id: sendToastId });
         } else {
-          toast.success('NeuroSense EEG and Performance Reports sent to patient & clinic + email.', { duration: 5000 });
           setClaudeReportSent(true);
+          setClaudeEmailStatus('queued');
+          claudeEmailJobRef.current = emailResult?.jobId || null;
+          void watchReportEmailStatus(baseUrl, emailHeaders, emailResult?.jobId, sendToastId,
+            'Neurosense Performance Report email sent.', status => {
+              if (claudeEmailJobRef.current !== emailResult?.jobId) return;
+              setClaudeEmailStatus(status);
+              if (status === 'failed') setClaudeReportSent(false);
+            });
         }
       } catch (emailError) {
         console.error('Error preparing Claude report emails:', emailError);
-        toast.error('Report saved, but email delivery failed. Please check the server logs.');
+        toast.error('Report saved, but email delivery could not be queued.', { id: sendToastId });
       }
 
     } catch (error) {
@@ -2095,6 +2171,9 @@ const AlgorithmDataProcessor = () => {
     const url = record.claude_report_url || record.claudeReportUrl;
     if (!url) { toast.error('No Neurosense Performance Report on this record'); return; }
 
+    if (sendingHistoryReportId) return;
+    setSendingHistoryReportId(`claude-${record.id}`);
+    let sendToastId;
     try {
       const patientName = record.inputData?.patientName || record.patientName || getPatientName(selectedPatient);
       const patientId = record.patientId || record.inputData?.patientId || selectedPatient?.id;
@@ -2135,9 +2214,9 @@ const AlgorithmDataProcessor = () => {
       };
 
       await saveSharedReport(reportData);
+      sendToastId = toast.loading('Queueing report email…');
 
-      const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
-      const baseUrl = apiUrl.replace(/\/api\/?$/, '');
+      const baseUrl = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/api\/?$/, '');
       const token = await getFreshToken();
       const emailHeaders = { 'Content-Type': 'application/json' };
       if (token) {
@@ -2148,6 +2227,7 @@ const AlgorithmDataProcessor = () => {
         method: 'POST',
         headers: emailHeaders,
         body: JSON.stringify({
+          patientId,
           patientName: patientName,
           patientEmail: patientEmail,
           clinicName: clinicName,
@@ -2158,18 +2238,15 @@ const AlgorithmDataProcessor = () => {
           generatedAt: record.processed_at || record.processedAt || record.created_at || record.createdAt || new Date().toISOString()
         })
       });
-      if (!response.ok) throw new Error(`Server error (${response.status})`);
-
-      // The performance report is generated from the base NeuroSense EEG PDF;
-      // share both files when sending a historical processing record as well.
-      if (record.pdfUrl || record.pdf_url) {
-        await sendReportForRecord(record);
-      }
-
-      toast.success('NeuroSense EEG and Performance Reports sent to patient & clinic.');
+      const queued = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(queued?.message || `Server error (${response.status})`);
+      void watchReportEmailStatus(baseUrl, emailHeaders, queued?.jobId, sendToastId, 'Neurosense Performance Report email sent.');
+      if (record.pdfUrl || record.pdf_url) await sendReportForRecord(record);
     } catch (error) {
       console.error('❌ Error sending Claude report for record:', error);
-      toast.error(getFriendlyErrorMessage(error, 'Failed to send the Neurosense Performance Report. Please try again.'));
+      toast.error(getFriendlyErrorMessage(error, 'Failed to send the Neurosense Performance Report. Please try again.'), { id: sendToastId });
+    } finally {
+      setSendingHistoryReportId(null);
     }
   };
 
@@ -2180,6 +2257,9 @@ const AlgorithmDataProcessor = () => {
     const url = record.pdfUrl || record.pdf_url;
     if (!url) { toast.error('No Neurosense Report on this record'); return; }
 
+    if (sendingHistoryReportId) return;
+    setSendingHistoryReportId(`neurosense-${record.id}`);
+    let sendToastId;
     try {
       const patientName = record.inputData?.patientName || record.patientName || getPatientName(selectedPatient);
       const patientId = record.patientId || record.inputData?.patientId || selectedPatient?.id;
@@ -2220,9 +2300,9 @@ const AlgorithmDataProcessor = () => {
       };
 
       await saveSharedReport(reportData);
+      sendToastId = toast.loading('Queueing report email…');
 
-      const apiUrl = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '' : 'http://localhost:5000');
-      const baseUrl = apiUrl.replace(/\/api\/?$/, '');
+      const baseUrl = import.meta.env.PROD ? '' : (import.meta.env.VITE_API_URL || 'http://localhost:5000').replace(/\/api\/?$/, '');
       const token = await getFreshToken();
       const emailHeaders = { 'Content-Type': 'application/json' };
       if (token) {
@@ -2233,6 +2313,7 @@ const AlgorithmDataProcessor = () => {
         method: 'POST',
         headers: emailHeaders,
         body: JSON.stringify({
+          patientId,
           patientName: patientName,
           patientEmail: patientEmail,
           clinicName: clinicName,
@@ -2243,12 +2324,14 @@ const AlgorithmDataProcessor = () => {
           generatedAt: record.processed_at || record.processedAt || record.created_at || record.createdAt || new Date().toISOString()
         })
       });
-      if (!response.ok) throw new Error(`Server error (${response.status})`);
-
-      toast.success('Neurosense Report sent to patient & clinic.');
+      const queued = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(queued?.message || `Server error (${response.status})`);
+      void watchReportEmailStatus(baseUrl, emailHeaders, queued?.jobId, sendToastId, 'NeuroSense Report email sent.');
     } catch (error) {
       console.error('❌ Error sending Neurosense Report for record:', error);
-      toast.error(getFriendlyErrorMessage(error, 'Failed to send the Neurosense Report. Please try again.'));
+      toast.error(getFriendlyErrorMessage(error, 'Failed to send the Neurosense Report. Please try again.'), { id: sendToastId });
+    } finally {
+      setSendingHistoryReportId(null);
     }
   };
 
@@ -3474,10 +3557,10 @@ const AlgorithmDataProcessor = () => {
                       ? 'bg-purple-400 text-white cursor-wait'
                       : 'bg-purple-600 hover:bg-purple-700 text-white'
                   }`}
-                  title={reportSent ? 'Report already sent' : !pdfUrl ? 'Generate PDF report first' : 'Send report to clinic and patient'}
+                  title={reportSent ? (reportEmailStatus === 'sent' ? 'Report email sent' : reportEmailStatus === 'partial' ? 'Patient received the email; clinic copy failed' : 'Report email queued') : !pdfUrl ? 'Generate PDF report first' : 'Send report to clinic and patient'}
                 >
                   <Send className="h-5 w-5" />
-                  <span>{reportSent ? '✓ Sent' : isSendingReport ? 'Sending...' : 'Send Report to Clinic & Patient'}</span>
+                  <span aria-live="polite">{reportSent ? (reportEmailStatus === 'sent' ? '✓ Sent' : reportEmailStatus === 'partial' ? '⚠ Clinic copy failed' : '✓ Queued') : isSendingReport ? 'Queueing report email…' : reportEmailStatus === 'failed' ? 'Retry Report Email' : 'Send Report to Clinic & Patient'}</span>
                 </button>
                 ) : (
                 <>
@@ -3584,10 +3667,10 @@ const AlgorithmDataProcessor = () => {
                             ? 'bg-purple-400 text-white cursor-wait'
                             : 'bg-purple-600 hover:bg-purple-700 text-white'
                         }`}
-                        title={claudeReportSent ? 'Report already sent' : 'Send Claude report to clinic and patient'}
+                        title={claudeReportSent ? (claudeEmailStatus === 'sent' ? 'Report email sent' : claudeEmailStatus === 'partial' ? 'Patient received the email; clinic copy failed' : 'Report email queued') : 'Send Claude report to clinic and patient'}
                       >
                         <Send className="h-5 w-5" />
-                        <span>{claudeReportSent ? '✓ Sent' : isSendingClaudeReport ? 'Sending…' : 'Send Report to Clinic & Patient'}</span>
+                        <span aria-live="polite">{claudeReportSent ? (claudeEmailStatus === 'sent' ? '✓ Sent' : claudeEmailStatus === 'partial' ? '⚠ Clinic copy failed' : '✓ Queued') : isSendingClaudeReport ? 'Queueing report email…' : claudeEmailStatus === 'failed' ? 'Retry Report Email' : 'Send Report to Clinic & Patient'}</span>
                       </button>
                     </>
                   )}
@@ -3944,6 +4027,8 @@ const AlgorithmDataProcessor = () => {
                     {(record.pdfUrl || record.pdf_url) && (
                       <button
                         onClick={() => sendReportForRecord(record)}
+                        disabled={Boolean(sendingHistoryReportId)}
+                        aria-busy={sendingHistoryReportId === `neurosense-${record.id}`}
                         className="px-3 py-2 text-sm bg-teal-600 hover:bg-teal-700 text-white rounded-lg transition-colors flex items-center justify-center space-x-1"
                         title="Send the Neurosense Report to the patient and clinic"
                       >
@@ -3967,6 +4052,8 @@ const AlgorithmDataProcessor = () => {
                     {(record.claude_report_url || record.claudeReportUrl) && (
                       <button
                         onClick={() => sendClaudeReportForRecord(record)}
+                        disabled={Boolean(sendingHistoryReportId)}
+                        aria-busy={sendingHistoryReportId === `claude-${record.id}`}
                         className="px-3 py-2 text-sm bg-purple-600 hover:bg-purple-700 text-white rounded-lg transition-colors flex items-center justify-center space-x-1"
                         title="Send the Claude report to the patient and clinic"
                       >
