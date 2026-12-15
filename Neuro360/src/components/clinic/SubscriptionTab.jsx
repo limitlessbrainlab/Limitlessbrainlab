@@ -1,4 +1,3 @@
-import checkoutCatalog from '../../../server/config/checkoutCatalog.json';
 import StripeService from '../../services/stripeService';
 import React, { useState, useEffect } from 'react';
 import {
@@ -24,10 +23,6 @@ import { getFriendlyErrorMessage } from '../../utils/friendlyError';
 
 const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000/api');
 
-// Fallback credit packages (used if DB fetch fails)
-const FALLBACK_PACKAGES = Object.fromEntries(Object.entries(checkoutCatalog.clinicReportFallbacks).map(([type, packs]) => [
-  type, Object.entries(packs).map(([id, pack]) => ({ id, reports: pack.reports, priceINR: pack.INR, priceUSD: pack.USD, label: pack.name, popular: id === 'clinic-10' }))
-]));
 const LOW_CREDITS_THRESHOLD = 3;
 
 const SubscriptionTab = ({ onPaymentSuccess } = {}) => {
@@ -205,7 +200,8 @@ const SubscriptionTab = ({ onPaymentSuccess } = {}) => {
         .eq('is_active', true)
         .order('sort_order', { ascending: true });
 
-      if (!error && data && data.length > 0) {
+      if (error) throw error;
+      if (data) {
         const grouped = {};
         data.forEach(pkg => {
           if (!grouped[pkg.clinic_type]) grouped[pkg.clinic_type] = [];
@@ -221,14 +217,13 @@ const SubscriptionTab = ({ onPaymentSuccess } = {}) => {
         setDbPackages(grouped);
       }
     } catch (err) {
-      console.warn('Failed to load pricing from DB, using fallback:', err);
+      console.warn('Failed to load pricing from DB:', err);
+      toast.error('Could not load credit packages. Please try again.');
     }
   };
 
   const getPackages = () => {
-    const source = dbPackages || FALLBACK_PACKAGES;
-    const all = source[clinicType] || source.lbl_partner || FALLBACK_PACKAGES.lbl_partner;
-    return all.filter(pkg => pkg.reports === 5);
+    return dbPackages?.[clinicType] || [];
   };
 
   const getPackagePrice = (pkg) => {
@@ -237,6 +232,10 @@ const SubscriptionTab = ({ onPaymentSuccess } = {}) => {
 
   const handleRefillClick = () => {
     const packages = getPackages();
+    if (!packages.length) {
+      toast.error('No packages are available for your account type.');
+      return;
+    }
     setSelectedPackage(packages[0]);
     setShowCheckout(true);
   };
@@ -473,6 +472,9 @@ const SubscriptionTab = ({ onPaymentSuccess } = {}) => {
           </button>
         </div>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {dbPackages && clinicType && getPackages().length === 0 && (
+            <p className="text-gray-500">No packages are available for your account type.</p>
+          )}
           {getPackages().map(pkg => (
             <div key={pkg.id} className={`relative rounded-lg p-4 flex items-center justify-between ${pkg.popular ? 'bg-[#E4EFFF] border-2 border-[#323956]' : 'bg-gray-50 border border-gray-200'}`}>
               {pkg.popular && (

@@ -5608,6 +5608,7 @@ async function resolveClinicCredential(explicitPassword, email) {
     : String(row.plain_password || '').trim();
 
   if (!plain) {
+    if (row.password) throw new Error('The existing password is unavailable. Set a new password before sending credentials.');
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789@#$';
     plain = Array.from({ length: 12 }, () => chars.charAt(Math.floor(Math.random() * chars.length))).join('');
   }

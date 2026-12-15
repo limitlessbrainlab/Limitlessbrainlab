@@ -314,10 +314,11 @@ const ClinicManagement = ({ onUpdate }) => {
         toast.error(`A clinic/partner with email "${data.email}" already exists. Please use a different email.`);
         return;
       }
-      const password = data.password.trim();
+      const password = (data.password || '').trim();
+      const { password: _password, confirmPassword: _confirmPassword, ...clinicFields } = data;
 
       const clinicData = {
-        ...data,
+        ...clinicFields,
         email: normalizedEmail,
         clinic_type: data.clinicType || 'lbl_partner', // Snake_case for Supabase
         countryCode: data.countryCode || '+91', // Save country code separately
@@ -351,8 +352,10 @@ const ClinicManagement = ({ onUpdate }) => {
       // Store the login credentials on the just-created row. Guarded by the
       // database: only succeeds while the row is brand-new and passwordless.
       try {
-        const claimed = await credentialRpc.claimCredentials('clinics', clinicData.email, password);
-        if (claimed !== true) throw new Error('Secure credential setup is unavailable. Please try again.');
+        if (password) {
+          const claimed = await credentialRpc.claimCredentials('clinics', clinicData.email, password);
+          if (claimed !== true) throw new Error('Secure credential setup is unavailable. Please try again.');
+        }
       } catch (claimErr) {
         console.error('ALERT: credential claim failed during admin clinic creation:', claimErr?.message);
         try { await DatabaseService.delete('clinics', savedClinic.id); } catch (delErr) {
@@ -2160,8 +2163,8 @@ const ClinicModal = ({ clinic, clinics, user, onSubmit, onClose, register, handl
             />
           </div>
 
-          {/* Change Password — edit mode only (optional) — hidden for now */}
-          {false && clinic && (
+          {/* Change Password — edit mode only (optional) */}
+          {clinic && (
             <>
               <div>
                 <label className="block text-xs font-medium text-gray-700 mb-1">
@@ -2224,22 +2227,21 @@ const ClinicModal = ({ clinic, clinics, user, onSubmit, onClose, register, handl
             <>
               <div>
                 <label className="block text-xs font-medium text-gray-700 mb-1">
-                  Password *
+                  Password <span className="text-gray-400 font-normal">(optional — generated if blank)</span>
                 </label>
                 <div className="relative">
                   <input
                     type={showNewPassword ? "text" : "password"}
                     {...register('password', {
-                      required: 'Password is required',
                       minLength: {
                         value: 8,
                         message: 'Password must be at least 8 characters'
                       },
                       validate: {
-                        hasUpperCase: (v) => /[A-Z]/.test(v) || 'Must contain at least one uppercase letter',
-                        hasLowerCase: (v) => /[a-z]/.test(v) || 'Must contain at least one lowercase letter',
-                        hasNumber: (v) => /[0-9]/.test(v) || 'Must contain at least one number',
-                        hasSpecialChar: (v) => /[^a-zA-Z0-9]/.test(v) || 'Must contain at least one special character (!@#$%^&* etc.)'
+                        hasUpperCase: (v) => !v || /[A-Z]/.test(v) || 'Must contain at least one uppercase letter',
+                        hasLowerCase: (v) => !v || /[a-z]/.test(v) || 'Must contain at least one lowercase letter',
+                        hasNumber: (v) => !v || /[0-9]/.test(v) || 'Must contain at least one number',
+                        hasSpecialChar: (v) => !v || /[^a-zA-Z0-9]/.test(v) || 'Must contain at least one special character (!@#$%^&* etc.)'
                       }
                     })}
                     className="w-full px-2.5 py-1.5 pr-8 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-primary-500 focus:border-primary-500"
@@ -2273,15 +2275,14 @@ const ClinicModal = ({ clinic, clinics, user, onSubmit, onClose, register, handl
 
               <div>
                 <label className="block text-xs font-medium text-gray-700 mb-1">
-                  Confirm Password *
+                  Confirm Password
                 </label>
                 <div className="relative">
                   <input
                     type={showConfirmPassword ? "text" : "password"}
                     {...register('confirmPassword', {
-                      required: 'Password confirmation is required',
                       validate: (value, formValues) =>
-                        value === formValues.password || 'Passwords do not match'
+                        (value || '') === (formValues.password || '') || 'Passwords do not match'
                     })}
                     className="w-full px-2.5 py-1.5 pr-8 text-sm border border-gray-300 rounded-md focus:outline-none focus:ring-primary-500 focus:border-primary-500"
                   />
