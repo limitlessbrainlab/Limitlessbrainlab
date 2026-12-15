@@ -758,10 +758,13 @@ const ClinicManagement = ({ onUpdate }) => {
     try {
       const BASE_URL = getBaseUrl();
       const email = (clinic.email || '').trim().toLowerCase();
+      const { data: sessionData } = await supabase.auth.getSession();
+      const headers = { 'Content-Type': 'application/json' };
+      if (sessionData?.session?.access_token) headers.Authorization = `Bearer ${sessionData.session.access_token}`;
 
       const response = await fetch(`${BASE_URL}/api/clinic-credentials`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           clinicName: clinic.name,
           email,
