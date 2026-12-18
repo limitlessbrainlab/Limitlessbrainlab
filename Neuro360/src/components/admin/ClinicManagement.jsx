@@ -369,14 +369,11 @@ const ClinicManagement = ({ onUpdate }) => {
       setShowModal(false);
       reset();
 
-      // Admin-created clinics follow the same gate as self-registration: no credentials
-      // at create time. Send only a "Welcome to LBL" confirmation email now; the login
-      // credentials are emailed automatically when an admin approves the clinic in the
-      // Pending Approval queue (PendingClinicsNotification re-hashes plain_password and
-      // sends /api/clinic-credentials at that point).
+      let welcomeSent = false;
+      let credentialsSent = false;
       try {
         const API_BASE_URL = import.meta.env.VITE_API_URL || (import.meta.env.PROD ? '/api' : 'http://localhost:5000/api');
-        await fetch(`${API_BASE_URL}/registration-confirmation`, {
+        const response = await fetch(`${API_BASE_URL}/registration-confirmation`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -386,11 +383,22 @@ const ClinicManagement = ({ onUpdate }) => {
             type: 'clinic'
           })
         });
+        const result = await response.json();
+        welcomeSent = response.ok && result.success === true;
       } catch (emailError) {
-        // A failed welcome email must not fail creation — the clinic is still pending approval.
         console.warn('Welcome email failed:', emailError);
       }
-      toast.success(`Clinic "${data.name}" created and is now pending approval. A welcome email was sent; login credentials will be emailed automatically once you approve it in Pending Approval.`, { duration: 7000 });
+      try {
+        await sendCredentialsEmail({ name: data.name, email: normalizedEmail, contactPerson: data.contactPerson }, password);
+        credentialsSent = true;
+      } catch (emailError) {
+        console.warn('Credentials email failed:', emailError);
+      }
+      if (welcomeSent && credentialsSent) {
+        toast.success(`Clinic "${data.name}" created and is pending approval. Welcome and credentials emails were sent.`, { duration: 7000 });
+      } else {
+        toast.error(`Clinic "${data.name}" created and is pending approval, but ${!welcomeSent && !credentialsSent ? 'the welcome and credentials emails failed' : !welcomeSent ? 'the welcome email failed' : 'the credentials email failed'}. Please retry or share credentials manually.`, { duration: 8000 });
+      }
 
       // Reload clinics list (don't await to avoid blocking UI)
       loadClinics().catch(err => {
